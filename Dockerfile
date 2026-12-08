@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM python:3.12-slim-trixie
 
 # Avoids writing .pyc, makes logs unbuffered
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -10,8 +10,9 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends lftp openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
-RUN pip install --no-cache-dir --break-system-packages qbittorrent-api paramiko
+# Install Python dependencies (pinned in requirements.txt)
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # Copy scripts and assets
 COPY qbit_sftp_pull.py /app/qbit_sftp_pull.py
