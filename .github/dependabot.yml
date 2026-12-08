@@ -11,6 +11,11 @@ updates:
     directory: "/"
     schedule:
       interval: monthly
+    ignore:
+      # No Python version jumps (3.12 -> 3.13 ...): those are planned, tested
+      # upgrades. Fixes within 3.12 arrive anyway through the weekly rebuild.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions  # the build workflow's tools
     directory: "/"
     schedule:
