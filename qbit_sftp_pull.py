@@ -173,9 +173,9 @@ class SFTPManager:
         pkey = None
         if cfg.sftp_key_path:
             key_path = os.path.expanduser(cfg.sftp_key_path)
+            # DSSKey (DSA) was removed in paramiko 4.0
             key_loaders = [
-                paramiko.RSAKey, paramiko.Ed25519Key,
-                paramiko.ECDSAKey, paramiko.DSSKey,
+                paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey,
             ]
             last_err = None
             for loader in key_loaders:
@@ -225,6 +225,57 @@ class SFTPManager:
 # Download helpers — uses lftp for fast, resumable SFTP transfers
 # ---------------------------------------------------------------------------
 PART_SUFFIX = ".part"
+# lftp pget writes this next to a .part file when it stops cleanly. It records
+# which byte ranges are really on disk. pget reserves the full file size up
+# front, so a .part WITHOUT this file cannot be trusted: resuming it would skip
+# the gaps and produce a corrupted file.
+PGET_STATUS_SUFFIX = ".lftp-pget-status"
+# Seconds to let lftp save its progress on shutdown (Docker kills after 10s)
+LFTP_STOP_GRACE = 7
+
+# The lftp process currently running, so a shutdown can stop it cleanly
+_active_lftp: Optional[subprocess.Popen] = None
+
+
+def remove_untrusted_parts(local_dst: Path, is_dir: bool) -> int:
+    """
+    Delete .part files that have no pget status file next to them (left by a
+    crash, power cut or hard kill). That file then downloads again from
+    scratch instead of resuming into a corrupted result. Returns the count.
+    """
+    if is_dir:
+        parts = list(local_dst.rglob("*" + PART_SUFFIX)) if local_dst.is_dir() else []
+    else:
+        parts = [local_dst.with_name(local_dst.name + PART_SUFFIX)]
+    removed = 0
+    for part in parts:
+        status_file = part.with_name(part.name + PGET_STATUS_SUFFIX)
+        if part.is_file() and not status_file.exists():
+            log.warning("[RESUME] '%s' was interrupted without saving progress; "
+                        "restarting this file from scratch", part.name)
+            try:
+                part.unlink()
+                removed += 1
+            except OSError as e:
+                log.error("Could not delete '%s': %s", part, e)
+    return removed
+
+
+def stop_active_lftp() -> None:
+    """On shutdown, ask lftp to stop so it saves its progress file."""
+    proc = _active_lftp
+    if proc is None or proc.poll() is not None:
+        return
+    log.info("[LFTP] Stopping transfer cleanly so it can resume later...")
+    try:
+        proc.send_signal(signal.SIGCONT)  # in case it was paused
+        proc.terminate()
+        proc.wait(timeout=LFTP_STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        log.warning("[LFTP] lftp did not stop in %ds; it will restart "
+                    "interrupted files from scratch", LFTP_STOP_GRACE)
+    except Exception as e:
+        log.warning("[LFTP] Error while stopping lftp: %s", e)
 
 
 def sftp_is_dir(sftp: paramiko.SFTPClient, remote_path: str) -> bool:
@@ -415,6 +466,9 @@ open -u {shlex.quote(cfg.sftp_user)},{shlex.quote(escaped_pass)} sftp://{cfg.sft
         text=True,
     )
 
+    global _active_lftp
+    _active_lftp = proc
+
     # Store PID in dl_state so the dashboard can trigger pause/resume
     if dl_state:
         dl_state.set_pid(proc.pid)
@@ -466,6 +520,7 @@ open -u {shlex.quote(cfg.sftp_user)},{shlex.quote(escaped_pass)} sftp://{cfg.sft
     stdout_thread.join(timeout=5)
     stderr_thread.join(timeout=5)
     proc.wait()
+    _active_lftp = None
 
     # Stop progress monitor
     stop_event.set()
@@ -594,6 +649,7 @@ def process_once(qbit_mgr: QbitManager, sftp_mgr: SFTPManager, cfg: Config,
             continue
         if has_partial:
             log.info("[RESUME] %s -> partial download found, resuming", t.name)
+            remove_untrusted_parts(local_dst, is_dir)
 
         try:
             if is_dir:
@@ -671,7 +727,10 @@ def _safe_int(env_var: str, default: int) -> int:
 
 def main() -> int:
     # Handle SIGTERM for clean Docker shutdown
-    signal.signal(signal.SIGTERM, lambda sig, frame: sys.exit(0))
+    def _on_sigterm(sig, frame):
+        stop_active_lftp()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     # --- qBittorrent host (pass as-is, credentials must stay in URL for reverse proxy) ---
     qbit_host = os.environ.get("QBIT_HOST", "http://127.0.0.1:8080")

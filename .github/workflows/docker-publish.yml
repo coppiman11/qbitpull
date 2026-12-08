@@ -1,14 +1,23 @@
 name: Build and Publish Docker Image
 
+# What gets published:
+#   push to "test" branch               -> :test only (main and :latest untouched)
+#   push to main, weekly, "Run workflow" -> :latest and a dated tag (e.g. :2026-12-08)
+#   pull requests (incl. Dependabot)     -> build and check only, nothing published
 on:
   push:
+    branches: [main, test]
+  pull_request:
     branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"   # every Monday 04:17 UTC, picks up security patches
+  workflow_dispatch:        # the manual "Run workflow" button
 
 env:
   IMAGE_NAME: coppiman11/qbitpull
 
 jobs:
-  build-and-push:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,25 +27,59 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Build image (fresh base image, no cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          pull: true
+          no-cache: true
+          load: true
+          push: false
+          tags: qbitpull:ci
+
+      - name: Check the image works
+        run: |
+          docker run --rm qbitpull:ci bash -c '
+            set -e
+            lftp --version | head -1
+            ssh -V
+            python -c "import paramiko, qbittorrentapi, dashboard, qbit_sftp_pull; print(\"paramiko\", paramiko.__version__)"
+          '
+
+      - name: Decide which tags to publish
+        id: tags
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "tags=" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref }}" = "refs/heads/test" ]; then
+            echo "tags=test" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "tags=latest $(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Log in to Docker Hub
+        if: steps.tags.outputs.tags != ''
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry
+        if: steps.tags.outputs.tags != ''
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          no-cache: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ghcr.io/${{ env.IMAGE_NAME }}:latest
+      - name: Publish the exact image that was checked
+        if: steps.tags.outputs.tags != ''
+        run: |
+          for t in ${{ steps.tags.outputs.tags }}; do
+            for repo in "${IMAGE_NAME}" "ghcr.io/${IMAGE_NAME}"; do
+              docker tag qbitpull:ci "$repo:$t"
+              docker push "$repo:$t"
+            done
+          done

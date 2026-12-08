@@ -1,0 +1,20 @@
+# Dependabot checks monthly for newer versions and opens a pull request for
+# each one. Nothing changes until a pull request is merged. Merging updates
+# main, which rebuilds :latest, so test big updates on the test branch first.
+version: 2
+updates:
+  - package-ecosystem: pip          # requirements.txt
+    directory: "/"
+    schedule:
+      interval: monthly
+  - package-ecosystem: docker       # FROM line in the Dockerfile
+    directory: "/"
+    schedule:
+      interval: monthly
+  - package-ecosystem: github-actions  # the build workflow's tools
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      actions:                      # one pull request for all of them
+        patterns: ["*"]
